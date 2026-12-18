@@ -1,5 +1,10 @@
 # scratch2wasm
 
+> **Archived / Moved**
+>
+> This repository has been moved into the [`spriteone-dev/xyo-cpp`](https://github.com/spriteone-dev/xyo-cpp) monorepo:
+> https://github.com/spriteone-dev/xyo-cpp/tree/main/packages/wasm
+
 scratch2wasm compiles Scratch 3.0 projects ahead of time into WebAssembly. It is a 100% pure AOT compiler with no interpreter fallback. If a script uses an unsupported opcode, `compileSb3` fails at compile time and throws `CompileError`.
 
 ## Architecture

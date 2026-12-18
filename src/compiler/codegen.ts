@@ -515,9 +515,14 @@ class ScriptCompiler {
   private directExtraLocals: ValTypeT[] = []
   private directNextLocal = 0
   private directTickLocal = 0
+  private isWarp = false
   // Numeric variable promotion (directMode only): layout key -> f64 WASM local.
   private readonly directPromotedLocals = new Map<string, number>()
   private readonly directPromotedLayouts = new Map<string, MemoryVarLayout>()
+  // General-purpose directMode procedure inlining (zero call/flush overhead).
+  private directInlineDepth = 0
+  private static readonly DIRECT_INLINE_MAX_DEPTH = 2
+  private static readonly DIRECT_INLINE_MAX_BLOCKS = 200
 
   constructor(
     private readonly target: Sb3Target,
@@ -956,6 +961,19 @@ class ScriptCompiler {
     return this.isNumericInitialList(l) ? l : null
   }
 
+  private listKey(layout: MemoryListLayout): string {
+    return `${layout.targetIndex}:${layout.key}`
+  }
+
+  /** True when a WList is provably numeric-only (initial + all writes numeric). */
+  private isProjectNumericOnlyList(layout: MemoryListLayout): boolean {
+    try {
+      return (this.ctx.projectNumericOnlyLists as Set<string>).has(this.listKey(layout))
+    } catch {
+      return false
+    }
+  }
+
   private listHdrBytes(layout: MemoryListLayout): number[] {
     return Instr.i32Const(this.ctx.memoryLayout.listHeaderBase + layout.slot * 16)
   }
@@ -1143,6 +1161,18 @@ class ScriptCompiler {
     ]
   }
 
+  /**
+   * Branchless Val boxing for provably NaN-free f64 registers (numeric
+   * variable promotion): registers never hold NaN by the store discipline
+   * (every store goes through `emitDirectPromoF64Value` which erases NaN via
+   * `nanZero`, entry/reload/from-list values come from `valToNumber` which
+   * never yields NaN), so a bare `i64.reinterpret_f64` is byte-identical to
+   * the checked form with no branch or extra local traffic.
+   */
+  private emitNumCanonicalUnchecked(f64bytes: number[]): number[] {
+    return [...f64bytes, ...Instr.i64ReinterpretF64()]
+  }
+
   /** Inline Scratch floored-mod: assumes a,b f64 on stack, returns f64.
    *  Uses f64Tmp/f64Tmp2. With checkZero, b == 0 yields NaN (Scratch
    *  semantics); callers with a provably nonzero divisor skip the check. */
@@ -1250,6 +1280,57 @@ class ScriptCompiler {
       ...Instr.f64Const(0),
       ...Instr.end(),
     ]
+  }
+
+  /**
+   * Numeric-only WList direct `f64.load` (zero tag-check): for lists proven to
+   * hold only IEEE-754 numbers, `WList` already stores NaN-boxed `i64` whose
+   * bits are identical to `f64` bits (NaN canonicalized to `VAL_NAN`), so a
+   * bare `f64.load` reads the exact same 8 bytes with no `i64` tag check and
+   * no `$valToNumber` fallback branch. Bounds check `1 <= idx <= len` kept.
+   */
+  private emitListLoadF64InlineNumericOnly(hdrBytes: number[], idxBytes: number[]): number[] {
+    const i32t = this.i32TmpLocal
+    const f64t = this.f64TmpLocal
+    return [
+      ...idxBytes,
+      ...Instr.localSet(f64t),
+      ...hdrBytes,
+      ...Instr.localSet(i32t),
+      ...Instr.localGet(f64t),
+      ...Instr.f64Const(1),
+      ...Instr.f64Ge(),
+      ...Instr.localGet(f64t),
+      ...Instr.localGet(i32t),
+      ...Instr.i32Load(4),
+      ...Instr.f64ConvertI32S(),
+      ...Instr.f64Const(1),
+      ...Instr.f64Add(),
+      ...Instr.f64Lt(),
+      ...Instr.i32And(),
+      ...Instr.if(ValType.f64),
+      ...Instr.localGet(i32t),
+      ...Instr.i32Load(0),
+      ...Instr.localGet(f64t),
+      ...Instr.i32TruncF64S(),
+      ...Instr.i32Const(1),
+      ...Instr.i32Sub(),
+      ...Instr.i32Const(3),
+      ...Instr.i32Shl(),
+      ...Instr.i32Add(),
+      ...Instr.f64Load(0),
+      ...Instr.else(),
+      ...Instr.f64Const(0),
+      ...Instr.end(),
+    ]
+  }
+
+  /** Numeric-only direct load dispatch: unchecked `f64.load` when proven numeric. */
+  private emitListLoadF64ForList(layout: MemoryListLayout, idxBytes: number[]): number[] {
+    if (this.isProjectNumericOnlyList(layout)) {
+      return this.emitListLoadF64InlineNumericOnly(this.listHdrBytes(layout), idxBytes)
+    }
+    return this.emitListLoadF64Inline(this.listHdrBytes(layout), idxBytes)
   }
 
   private emitListStoreInline(hdrBytes: number[], idxBytes: number[], valBytes: number[]): number[] {
@@ -1441,7 +1522,7 @@ class ScriptCompiler {
       const promoted = this.directPromotedLocalForToken(token)
       if (promoted !== undefined) {
         return [
-          ...this.emitNumCanonicalInline(Instr.localGet(promoted)),
+          ...this.emitNumCanonicalUnchecked(Instr.localGet(promoted)),
           ...this.call('valToHandle'),
         ]
       }
@@ -1479,7 +1560,7 @@ class ScriptCompiler {
         if (this.directMode) {
           const promoted = this.directPromotedLocalForToken(spec.literal)
           if (promoted !== undefined) {
-            return this.emitNumCanonicalInline(Instr.localGet(promoted))
+            return this.emitNumCanonicalUnchecked(Instr.localGet(promoted))
           }
         }
         const layout = this.fastVarForToken(spec.literal)
@@ -1521,7 +1602,7 @@ class ScriptCompiler {
         if (this.directMode) {
           const promoted = this.directPromotedLocalForToken(this.fieldVarToken(block, 'VARIABLE'))
           if (promoted !== undefined) {
-            return this.emitNumCanonicalInline(Instr.localGet(promoted))
+            return this.emitNumCanonicalUnchecked(Instr.localGet(promoted))
           }
         }
         const layout = this.fastVarForToken(this.fieldVarToken(block, 'VARIABLE'))
@@ -1594,6 +1675,17 @@ class ScriptCompiler {
           if (fusion) return this.emitI32BoolToValTrueFalse(fusion)
           const charFusion = this.emitVarCharEqualsFusionI32(ls, rs)
           if (charFusion) return this.emitI32BoolToValTrueFalse(charFusion)
+          const listFusion = this.emitListItemCharEqualsFusionI32(ls, rs)
+          if (listFusion) return this.emitI32BoolToValTrueFalse(listFusion)
+          const lv = this.variableCompareSpec(ls)
+          const rv = this.variableCompareSpec(rs)
+          if (lv && !rv) {
+            const hybrid = this.emitVariableNumericCompare('eq', lv, rs, true)
+            if (hybrid) return this.emitI32BoolToValTrueFalse(hybrid)
+          } else if (rv && !lv) {
+            const hybrid = this.emitVariableNumericCompare('eq', rv, ls, false)
+            if (hybrid) return this.emitI32BoolToValTrueFalse(hybrid)
+          }
         }
         const c = [...v('OPERAND1'), ...v('OPERAND2'), ...this.opsCall('valCompare'), ...Instr.i32Eqz()]
         return this.emitI32BoolToValTrueFalse(c)
@@ -1611,6 +1703,15 @@ class ScriptCompiler {
           const ln = this.emitStrictNumericSpec(ls, 0)
           const rn = this.emitStrictNumericSpec(rs, 0)
           if (ln && rn) return this.emitI32BoolToValTrueFalse(this.emitNumericCompare('lt', ln, rn))
+          const lv = this.variableCompareSpec(ls)
+          const rv = this.variableCompareSpec(rs)
+          if (lv && !rv) {
+            const hybrid = this.emitVariableNumericCompare('lt', lv, rs, true)
+            if (hybrid) return this.emitI32BoolToValTrueFalse(hybrid)
+          } else if (rv && !lv) {
+            const hybrid = this.emitVariableNumericCompare('lt', rv, ls, false)
+            if (hybrid) return this.emitI32BoolToValTrueFalse(hybrid)
+          }
         }
         const c = [...v('OPERAND1'), ...v('OPERAND2'), ...this.opsCall('valCompare'), ...Instr.i32Const(0), ...Instr.i32LtS()]
         return this.emitI32BoolToValTrueFalse(c)
@@ -1628,6 +1729,15 @@ class ScriptCompiler {
           const ln = this.emitStrictNumericSpec(ls, 0)
           const rn = this.emitStrictNumericSpec(rs, 0)
           if (ln && rn) return this.emitI32BoolToValTrueFalse(this.emitNumericCompare('gt', ln, rn))
+          const lv = this.variableCompareSpec(ls)
+          const rv = this.variableCompareSpec(rs)
+          if (lv && !rv) {
+            const hybrid = this.emitVariableNumericCompare('gt', lv, rs, true)
+            if (hybrid) return this.emitI32BoolToValTrueFalse(hybrid)
+          } else if (rv && !lv) {
+            const hybrid = this.emitVariableNumericCompare('gt', rv, ls, false)
+            if (hybrid) return this.emitI32BoolToValTrueFalse(hybrid)
+          }
         }
         const c = [...v('OPERAND1'), ...v('OPERAND2'), ...this.opsCall('valCompare'), ...Instr.i32Const(0), ...Instr.i32GtS()]
         return this.emitI32BoolToValTrueFalse(c)
@@ -2121,7 +2231,7 @@ class ScriptCompiler {
         const idxSpec = this.inputSpec(block, 'INDEX')
         if (listLayout && !this.isKeywordIndexSpec(idxSpec)) {
           return {
-            bytes: this.emitListLoadF64Inline(this.listHdrBytes(listLayout), numIn('INDEX', 1)),
+            bytes: this.emitListLoadF64ForList(listLayout, numIn('INDEX', 1)),
             mayNaN: false,
           }
         }
@@ -2318,14 +2428,105 @@ class ScriptCompiler {
     otherSpec: InputSpec,
     variableOnLeft: boolean,
   ): number[] | null {
-    const varVal = this.emitVarLoadValCurrent(variable.layout)
-    const otherVal = this.emitValInputSpec(otherSpec, 0)
-    const left = variableOnLeft ? varVal : otherVal
-    const right = variableOnLeft ? otherVal : varVal
-    const cmp = [...left, ...right, ...this.opsCall('valCompare')]
-    if (kind === 'eq') return [...cmp, ...Instr.i32Eqz()]
-    if (kind === 'lt') return [...cmp, ...Instr.i32Const(0), ...Instr.i32LtS()]
-    return [...cmp, ...Instr.i32Const(0), ...Instr.i32GtS()]
+    // Fast path: one side provably numeric (f64), other side a non-promoted
+    // memory variable holding either a number or a numeric-like string
+    // (e.g. FSPT `distest < mindist` where `mindist` starts as "infinity"
+    // and becomes a number after the first sphere hit; `bg > 0`, etc).
+    // Instead of unconditionally calling `$valCompare`, check the variable's
+    // NaN-boxed tag inline: `((bits >> 48) & 0xfff8) != 0x7ff8` means a
+    // non-NaN f64 number (VAL_NAN, heap strings, singletons all fail the
+    // test and take the exact `$valCompare` fallback, preserving Scratch
+    // string semantics including "NaN"/"infinity"). When numeric, compare
+    // directly with f64 ops; only the string case pays for `$valCompare`.
+    // This is 100% sound and mirrors the `xyo-cpp` approach.
+    const numericOther =
+      this.emitCompareNumericSpec(otherSpec, 0) ?? this.emitStrictNumericSpec(otherSpec, 0)
+    if (!numericOther) {
+      const varVal = this.emitVarLoadValCurrent(variable.layout)
+      const otherVal = this.emitValInputSpec(otherSpec, 0)
+      const left = variableOnLeft ? varVal : otherVal
+      const right = variableOnLeft ? otherVal : varVal
+      const cmp = [...left, ...right, ...this.opsCall('valCompare')]
+      if (kind === 'eq') return [...cmp, ...Instr.i32Eqz()]
+      if (kind === 'lt') return [...cmp, ...Instr.i32Const(0), ...Instr.i32LtS()]
+      return [...cmp, ...Instr.i32Const(0), ...Instr.i32GtS()]
+    }
+    // Staging: numeric f64 -> f64CmpA, variable Val -> i64Tmp. These locals
+    // are not used as scratch by the emissions below (numeric emission is
+    // complete before staging; numCanonical uses f64Tmp only).
+    const numLocal = this.f64CmpALocal
+    const varLocal = this.i64TmpLocal
+    const preamble: number[] = [
+      ...numericOther.bytes,
+      ...Instr.localSet(numLocal),
+      ...this.emitVarLoadValCurrent(variable.layout),
+      ...Instr.localSet(varLocal),
+    ]
+    const isVarNumeric: number[] = [
+      ...Instr.localGet(varLocal),
+      ...Instr.i64Const(48n),
+      ...Instr.i64ShrU(),
+      ...Instr.i32WrapI64(),
+      ...Instr.i32Const(0xfff8),
+      ...Instr.i32And(),
+      ...Instr.i32Const(0x7ff8),
+      ...Instr.i32Ne(),
+    ]
+    const varF64: number[] = [...Instr.localGet(varLocal), ...Instr.f64ReinterpretI64()]
+    const otherF64: number[] = Instr.localGet(numLocal)
+    let fast: number[]
+    if (kind === 'eq') {
+      // Variable is provably non-NaN here (VAL_NAN fails the tag check, and
+      // memory never holds non-canonical NaNs); f64Eq matches valCompare
+      // for number-vs-number and number-vs-NaN("NaN" string) alike.
+      fast = [...varF64, ...otherF64, ...Instr.f64Eq()]
+    } else if (kind === 'lt') {
+      if (variableOnLeft) {
+        // (var < other) || isNaN(other): var=5 vs "NaN" -> true ("5"<"NaN").
+        fast = [
+          ...varF64,
+          ...otherF64,
+          ...Instr.f64Lt(),
+          ...otherF64,
+          ...otherF64,
+          ...Instr.f64Ne(),
+          ...Instr.i32Or(),
+        ]
+      } else {
+        // (other < var): NaN < var is false, matching "NaN" > "5".
+        fast = [...otherF64, ...varF64, ...Instr.f64Lt()]
+      }
+    } else {
+      if (variableOnLeft) {
+        // (var > other): 5 > NaN is false, matching "5" < "NaN".
+        fast = [...varF64, ...otherF64, ...Instr.f64Gt()]
+      } else {
+        // (other > var) || isNaN(other): "NaN" > "5" -> true.
+        fast = [
+          ...otherF64,
+          ...varF64,
+          ...Instr.f64Gt(),
+          ...otherF64,
+          ...otherF64,
+          ...Instr.f64Ne(),
+          ...Instr.i32Or(),
+        ]
+      }
+    }
+    // Fallback: other f64 -> canonical Val (NaN becomes VAL_NAN, exactly as
+    // the Val path would), then full $valCompare.
+    const otherValFallback = this.emitNumCanonicalInline(Instr.localGet(numLocal))
+    const varValFallback = Instr.localGet(varLocal)
+    const leftFb = variableOnLeft ? varValFallback : otherValFallback
+    const rightFb = variableOnLeft ? otherValFallback : varValFallback
+    const fallbackCmp = [...leftFb, ...rightFb, ...this.opsCall('valCompare')]
+    const fallback: number[] =
+      kind === 'eq'
+        ? [...fallbackCmp, ...Instr.i32Eqz()]
+        : kind === 'lt'
+          ? [...fallbackCmp, ...Instr.i32Const(0), ...Instr.i32LtS()]
+          : [...fallbackCmp, ...Instr.i32Const(0), ...Instr.i32GtS()]
+    return [...preamble, ...isVarNumeric, ...Instr.if(ValType.i32), ...fast, ...Instr.else(), ...fallback, ...Instr.end()]
   }
 
   private singleAsciiNonDigitChar(spec: InputSpec): string | null {
@@ -2774,6 +2975,132 @@ class ScriptCompiler {
     ]
   }
 
+  /**
+   * `listItem == "c"` fusion for a single ASCII non-digit char (heap-vs-static
+   * `valCompare` workaround). A numeric-list item is a Number and can never
+   * equal a single non-digit char, so the result is constant false. A
+   * non-numeric-list item holding a flat Latin-1 string of length 1 is
+   * compared inline (ASCII case-fold); ropes, UTF-16, longer strings and
+   * non-strings take the `$valCompare` fallback / constant false.
+   * Returns i32 0/1 bytes, or null when inapplicable.
+   * Uses i64Tmp (item), i32Tmp (ptr), i32Tmp2 (scratch).
+   * Paper Minecraft `Generator.DoSkySea`: `item of _BLOCK_DATA == "Y"`
+   * always returned false via `$valCompare` (heap list item vs static
+   * single-char), stalling world-gen with `_Level.length=25600` and
+   * `i_z3` underflowing to -3.7B. The inline byte compare fixes it.
+   */
+  private listItemBlockForCharFusion(spec: InputSpec): Sb3Block | null {
+    if (!spec.blockId) return null;
+    try {
+      const b = this.blockById(spec.blockId);
+      if (b.opcode !== 'data_itemoflist') return null;
+      return b;
+    } catch {
+      return null;
+    }
+  }
+
+  private emitListItemCharEqualsFusionI32(leftSpec: InputSpec, rightSpec: InputSpec): number[] | null {
+    const lc = this.singleAsciiNonDigitChar(leftSpec);
+    const rc = this.singleAsciiNonDigitChar(rightSpec);
+    if (lc === null && rc === null) return null;
+    let itemSpec: InputSpec | null = null;
+    let charSpec: InputSpec | null = null;
+    let char: string | null = null;
+    let itemBlock: Sb3Block | null = null;
+    const leftItem = this.listItemBlockForCharFusion(leftSpec);
+    const rightItem = this.listItemBlockForCharFusion(rightSpec);
+    if (leftItem && !rightItem && rc !== null) {
+      itemSpec = leftSpec;
+      charSpec = rightSpec;
+      char = rc;
+      itemBlock = leftItem;
+    } else if (rightItem && !leftItem && lc !== null) {
+      itemSpec = rightSpec;
+      charSpec = leftSpec;
+      char = lc;
+      itemBlock = rightItem;
+    } else {
+      return null;
+    }
+    // Numeric lists hold Numbers; a Number never stringifies to a single
+    // non-digit char ("0"-"9" excluded above), so the result is constant false.
+    try {
+      const listToken = this.fieldVarToken(itemBlock!, 'LIST');
+      if (this.fastNumericListForToken(listToken)) return Instr.i32Const(0);
+    } catch {
+      /* fall through to generic item load */
+    }
+    const lowerCode = (char as string).toLowerCase().charCodeAt(0);
+    const S = this.i64TmpLocal;
+    const P = this.i32TmpLocal;
+    const T = this.i32Tmp2Local;
+    const fallback: number[] = [
+      ...Instr.localGet(S),
+      ...this.emitValInputSpec(charSpec as InputSpec, ''),
+      ...this.opsCall('valCompare'),
+      ...Instr.i32Eqz(),
+    ];
+    return [
+      ...this.emitValInputSpec(itemSpec as InputSpec, ''),
+      ...Instr.localSet(S),
+      ...Instr.localGet(S),
+      ...Instr.i64Const(48n),
+      ...Instr.i64ShrU(),
+      ...Instr.i32WrapI64(),
+      ...Instr.i32Const(0x7ff9),
+      ...Instr.i32Eq(),
+      ...Instr.if(ValType.i32),
+      ...Instr.localGet(S),
+      ...Instr.i32WrapI64(),
+      ...Instr.localTee(P),
+      ...Instr.i32Load(4),
+      ...Instr.localTee(T),
+      ...Instr.i32Const(WSTR_FLAG_CONS),
+      ...Instr.i32And(),
+      ...Instr.i32Eqz(),
+      ...Instr.localGet(T),
+      ...Instr.i32Const(WSTR_FLAG_LATIN1),
+      ...Instr.i32And(),
+      ...Instr.i32And(),
+      ...Instr.if(ValType.i32),
+      ...Instr.localGet(P),
+      ...Instr.i32Load(0),
+      ...Instr.i32Const(1),
+      ...Instr.i32Eq(),
+      ...Instr.if(ValType.i32),
+      ...Instr.localGet(P),
+      ...Instr.i32Const(16),
+      ...Instr.i32Add(),
+      ...Instr.i32Load8U(0),
+      ...Instr.localTee(T),
+      ...Instr.i32Const(0x41),
+      ...Instr.i32GeU(),
+      ...Instr.localGet(T),
+      ...Instr.i32Const(0x5b),
+      ...Instr.i32LtU(),
+      ...Instr.i32And(),
+      ...Instr.if(ValType.i32),
+      ...Instr.localGet(T),
+      ...Instr.i32Const(32),
+      ...Instr.i32Add(),
+      ...Instr.else(),
+      ...Instr.localGet(T),
+      ...Instr.end(),
+      ...Instr.i32Const(lowerCode),
+      ...Instr.i32Eq(),
+      ...Instr.else(),
+      ...Instr.i32Const(0),
+      ...Instr.end(),
+      ...Instr.else(),
+      ...fallback,
+      ...Instr.end(),
+      ...Instr.else(),
+      ...Instr.i32Const(0),
+      ...Instr.end(),
+    ];
+  }
+
   private emitBoolStaticBlock(blockId: string): number[] | null {
     const block = this.blockById(blockId)
     const boolIn = (name: string, fb: unknown = false): number[] =>
@@ -2818,6 +3145,8 @@ class ScriptCompiler {
         if (kind === 'eq') {
           const fusion = this.emitLetterEqualsFusionI32(leftSpec, rightSpec)
           if (fusion) return fusion
+          const listFusion = this.emitListItemCharEqualsFusionI32(leftSpec, rightSpec)
+          if (listFusion) return listFusion
         }
         if (this.valInputHasNonAscii(block, 'OPERAND1') || this.valInputHasNonAscii(block, 'OPERAND2')) {
           const opIndex = kind === 'gt' ? 0 : kind === 'lt' ? 1 : 2
@@ -2920,7 +3249,7 @@ class ScriptCompiler {
           const promoted = this.directPromotedLocalForToken(spec.literal)
           if (promoted !== undefined) {
             return [
-              ...this.emitNumCanonicalInline(Instr.localGet(promoted)),
+              ...this.emitNumCanonicalUnchecked(Instr.localGet(promoted)),
               ...this.call('valToHandle'),
               ...this.call('valBool'),
             ]
@@ -3236,6 +3565,20 @@ class ScriptCompiler {
     ) {
       return true
     }
+    // `data_itemoflist` is only provably numeric for numeric (fast WList)
+    // lists. Non-numeric lists hold strings like "Y"/"N" (e.g. Paper
+    // Minecraft `_BLOCK_DATA`), so their items must keep `$valCompare`
+    // semantics. Treating them as numeric made `var == "c"` fusion return
+    // constant false for `item == "Y"`, stalling Generator.DoSkySea with
+    // `_Level.length=25600` and `i_z3` underflowing to -3.7B.
+    if (block.opcode === 'data_itemoflist') {
+      try {
+        const token = this.fieldVarToken(block, 'LIST');
+        return this.fastNumericListForToken(token) !== null;
+      } catch {
+        return false;
+      }
+    }
     return new Set([
       'operator_add',
       'operator_subtract',
@@ -3247,7 +3590,6 @@ class ScriptCompiler {
       'operator_mathop',
       'operator_length',
       'data_lengthoflist',
-      'data_itemoflist',
       'data_itemnumoflist',
       'control_get_counter',
       'motion_xposition',
@@ -3274,6 +3616,16 @@ class ScriptCompiler {
         return this.emitFastVarNum(spec.literal)
       }
       return null
+    }
+    if (spec.blockId) {
+      const b = this.blockById(spec.blockId)
+      if (b.opcode === 'data_variable') {
+        const token = this.fieldVarToken(b, 'VARIABLE')
+        if (this.directMode && this.directPromotedLocalForToken(token) !== undefined) {
+          return this.emitFastVarNum(token)
+        }
+        return null
+      }
     }
     return this.emitNumStaticSpec(spec, fallback)
   }
@@ -3317,10 +3669,30 @@ class ScriptCompiler {
       b.opcode === 'argument_reporter_string_number' ||
       b.opcode === 'argument_reporter_boolean'
     ) {
-      return this.emitNumStaticSpec(spec, fallback)
+      if (spec.blockId) {
+      const b = this.blockById(spec.blockId)
+      if (b.opcode === 'data_variable') {
+        const token = this.fieldVarToken(b, 'VARIABLE')
+        if (this.directMode && this.directPromotedLocalForToken(token) !== undefined) {
+          return this.emitFastVarNum(token)
+        }
+        return null
+      }
+    }
+    return this.emitNumStaticSpec(spec, fallback)
     }
     if (this.isNumericResultSpec(spec)) {
-      return this.emitNumStaticSpec(spec, fallback)
+      if (spec.blockId) {
+      const b = this.blockById(spec.blockId)
+      if (b.opcode === 'data_variable') {
+        const token = this.fieldVarToken(b, 'VARIABLE')
+        if (this.directMode && this.directPromotedLocalForToken(token) !== undefined) {
+          return this.emitFastVarNum(token)
+        }
+        return null
+      }
+    }
+    return this.emitNumStaticSpec(spec, fallback)
     }
     return null
   }
@@ -4461,6 +4833,8 @@ class ScriptCompiler {
 
   emitDirectFunction(rootId: string | null): { locals: ValTypeT[]; body: number[] } {
     this.directMode = true
+    this.directInlineDepth = 0
+    this.isWarp = this.ctx.scripts[this.scriptIndex]?.warp ?? false
     this.directArgLocals.clear()
     this.argDefs.forEach((arg, idx) => {
       this.directArgLocals.set(arg.name, idx)
@@ -4506,6 +4880,7 @@ class ScriptCompiler {
     const body = [...entry, ...chain, ...this.emitDirectPromoFlush()]
 
     this.directMode = false
+    this.isWarp = false
     this.directPromotedLocals.clear()
     this.directPromotedLayouts.clear()
     this.i32TmpLocal = I32_TMP_LOCAL
@@ -4549,7 +4924,7 @@ class ScriptCompiler {
   private emitVarLoadValCurrent(layout: MemoryVarLayout): number[] {
     if (this.directMode) {
       const local = this.directPromotedLocals.get(this.directPromoKey(layout))
-      if (local !== undefined) return this.emitNumCanonicalInline(Instr.localGet(local))
+      if (local !== undefined) return this.emitNumCanonicalUnchecked(Instr.localGet(local))
     }
     return this.emitVarLoadVal(layout)
   }
@@ -4600,7 +4975,7 @@ class ScriptCompiler {
       if (filter && !filter.has(key)) continue
       const layout = this.directPromotedLayouts.get(key)
       if (!layout) continue
-      out.push(...this.emitVarStoreVal(layout, this.emitNumCanonicalInline(Instr.localGet(local))))
+      out.push(...this.emitVarStoreVal(layout, this.emitNumCanonicalUnchecked(Instr.localGet(local))))
     }
     return out
   }
@@ -4739,10 +5114,97 @@ class ScriptCompiler {
       for (const key of this.directPromotedLocals.keys()) {
         if (touched.has(key)) out.add(key)
       }
-    } catch { /* on error flush all: return full set */ 
+    } catch { /* on error flush all: return full set */
       for (const key of this.directPromotedLocals.keys()) out.add(key)
     }
     return out
+  }
+
+  /** Root block id of a direct procedure's body (hat.next), or null. */
+  private directCalleeRoot(calleeIdx: number): string | null {
+    try {
+      const script = this.ctx.scripts[calleeIdx]
+      if (!script) return null
+      const target = this.ctx.project.targets[script.targetIndex]
+      if (!target) return null
+      const hat = (target.blocks as Record<string, Sb3Block>)[script.blockId]
+      if (!hat) return null
+      return (hat.next ?? null) as string | null
+    } catch {
+      return null
+    }
+  }
+
+  /** Count blocks reachable from a callee body (next + substacks + expr inputs). */
+  private directCalleeBlockCount(calleeIdx: number): number {
+    const root = this.directCalleeRoot(calleeIdx)
+    if (root === null) return 0
+    const script = this.ctx.scripts[calleeIdx]
+    if (!script) return Number.MAX_SAFE_INTEGER
+    const target = this.ctx.project.targets[script.targetIndex]
+    if (!target) return Number.MAX_SAFE_INTEGER
+    let count = 0
+    const stack: string[] = [root]
+    const seen = new Set<string>()
+    while (stack.length > 0) {
+      const id = stack.pop()!
+      if (seen.has(id)) continue
+      seen.add(id)
+      const b = (target.blocks as Record<string, Sb3Block>)[id]
+      if (!b) continue
+      count++
+      if (count > ScriptCompiler.DIRECT_INLINE_MAX_BLOCKS) return count
+      if (b.next) stack.push(b.next)
+      for (const inp of Object.values(b.inputs)) {
+        if (!Array.isArray(inp)) continue
+        for (let i = 1; i < inp.length; i++) {
+          const v = (inp as unknown[])[i]
+          if (typeof v === 'string') stack.push(v)
+        }
+      }
+    }
+    return count
+  }
+
+  /** True when a callee body contains `control_stop` (any `this script` stop). */
+  private directCalleeHasStop(calleeIdx: number): boolean {
+    const root = this.directCalleeRoot(calleeIdx)
+    if (root === null) return false
+    const script = this.ctx.scripts[calleeIdx]
+    if (!script) return true
+    const target = this.ctx.project.targets[script.targetIndex]
+    if (!target) return true
+    const stack: string[] = [root]
+    const seen = new Set<string>()
+    while (stack.length > 0) {
+      const id = stack.pop()!
+      if (seen.has(id)) continue
+      seen.add(id)
+      const b = (target.blocks as Record<string, Sb3Block>)[id]
+      if (!b) continue
+      if (b.opcode === 'control_stop') return true
+      if (b.next) stack.push(b.next)
+      for (const inp of Object.values(b.inputs)) {
+        if (!Array.isArray(inp)) continue
+        for (let i = 1; i < inp.length; i++) {
+          const v = (inp as unknown[])[i]
+          if (typeof v === 'string') stack.push(v)
+        }
+      }
+    }
+    return false
+  }
+
+  /** General-purpose inline eligibility: non-recursive direct proc, same target, small, no stop. */
+  private isDirectInlineEligible(calleeIdx: number): boolean {
+    if (!this.ctx.directProcFuncIdx.has(calleeIdx)) return false
+    if (this.ctx.directProcIsRecursive.get(calleeIdx) === true) return false
+    const calleeScript = this.ctx.scripts[calleeIdx]
+    if (!calleeScript) return false
+    if (calleeScript.targetIndex !== this.targetIndex) return false
+    if (this.directCalleeHasStop(calleeIdx)) return false
+    if (this.directCalleeBlockCount(calleeIdx) > ScriptCompiler.DIRECT_INLINE_MAX_BLOCKS) return false
+    return true
   }
 
   private forEachVarToken(block: Sb3Block): unknown {
@@ -4814,7 +5276,7 @@ class ScriptCompiler {
         writes.set(key, { layout, kinds: [kind], count: 1 })
       }
     }
-    const stack: Array<{ id: string; inLoop: boolean }> = [{ id: rootId, inLoop: false }]
+    const stack: Array<{ id: string; inLoop: boolean; inlineDepth: number }> = [{ id: rootId, inLoop: false, inlineDepth: 0 }]
     const visited = new Set<string>()
     const callsInLoop: number[] = []
     const LOOP_OPS = new Set([
@@ -4826,7 +5288,7 @@ class ScriptCompiler {
       'control_forever',
     ])
     while (stack.length > 0) {
-      const { id, inLoop } = stack.pop()!
+      const { id, inLoop, inlineDepth } = stack.pop()!
       if (visited.has(id)) continue
       visited.add(id)
       let block: Sb3Block
@@ -4838,17 +5300,26 @@ class ScriptCompiler {
       const op = block.opcode
       // Ineligible: cross-thread or host-visible variable access.
       if (op === 'procedures_call') {
-        // Allow calls to direct-mode callees: caller flushes promoted regs
-        // before the call and reloads after, so inner loops without calls
-        // still run 100% in f64 registers.
-        // Exception: recursive procedures keep the old no-promotion behavior,
-        // since flush+reload on every recursive call outweighs register wins.
+        // Inlined callees share the caller's promoted registers (zero
+        // flush/reload), so walk their bodies as part of this procedure.
         try {
-          if (this.ctx.directProcIsRecursive.get(this.scriptIndex) === true) return null
           const code = String(block.mutation?.proccode ?? '')
           const calleeIdx = this.ctx.resolveProcedure(this.targetIndex, code, block)
-          if (calleeIdx === null || !this.ctx.directProcFuncIdx.has(calleeIdx)) return null
-          if (inLoop) callsInLoop.push(calleeIdx)
+          if (calleeIdx !== null && this.isDirectInlineEligible(calleeIdx) && inlineDepth < ScriptCompiler.DIRECT_INLINE_MAX_DEPTH) {
+            const calleeRoot = this.directCalleeRoot(calleeIdx)
+            if (calleeRoot && !visited.has(calleeRoot)) {
+              stack.push({ id: calleeRoot, inLoop, inlineDepth: inlineDepth + 1 })
+            }
+          } else {
+            // Allow calls to direct-mode callees: caller flushes promoted regs
+            // before the call and reloads after, so inner loops without calls
+            // still run 100% in f64 registers.
+            // Exception: recursive procedures keep the old no-promotion behavior,
+            // since flush+reload on every recursive call outweighs register wins.
+            if (this.ctx.directProcIsRecursive.get(this.scriptIndex) === true) return null
+            if (calleeIdx === null || !this.ctx.directProcFuncIdx.has(calleeIdx)) return null
+            if (inLoop) callsInLoop.push(calleeIdx)
+          }
         } catch {
           return null
         }
@@ -4879,7 +5350,7 @@ class ScriptCompiler {
           record(layout, { t: 'foreach', numeric })
         }
       }
-      if (block.next) stack.push({ id: block.next, inLoop })
+      if (block.next) stack.push({ id: block.next, inLoop, inlineDepth })
       // SUBSTACK bodies of loops execute inside the loop; other inputs inherit.
       const substackNames = op === 'control_if_else' ? ['SUBSTACK', 'SUBSTACK2'] : op === 'control_if' ? ['SUBSTACK'] : LOOP_OPS.has(op) ? ['SUBSTACK'] : []
       const substackIds = new Set<string>()
@@ -4888,7 +5359,7 @@ class ScriptCompiler {
           const sid = this.inputSpec(block, name).blockId
           if (sid) {
             substackIds.add(sid)
-            stack.push({ id: sid, inLoop: LOOP_OPS.has(op) ? true : inLoop })
+            stack.push({ id: sid, inLoop: LOOP_OPS.has(op) ? true : inLoop, inlineDepth })
           }
         } catch { /* ignore */ }
       }
@@ -4896,7 +5367,7 @@ class ScriptCompiler {
         if (!Array.isArray(inp)) continue
         for (let i = 1; i < inp.length; i++) {
           const v = (inp as unknown[])[i]
-          if (typeof v === 'string' && !substackIds.has(v) && !visited.has(v)) stack.push({ id: v, inLoop })
+          if (typeof v === 'string' && !substackIds.has(v) && !visited.has(v)) stack.push({ id: v, inLoop, inlineDepth })
         }
       }
     }
@@ -4917,6 +5388,17 @@ class ScriptCompiler {
           block = this.blockById(id)
         } catch {
           continue
+        }
+        // Inlined callees share registers: their reads count as caller reads.
+        if (block.opcode === 'procedures_call') {
+          try {
+            const code = String(block.mutation?.proccode ?? '')
+            const calleeIdx = this.ctx.resolveProcedure(this.targetIndex, code, block)
+            if (calleeIdx !== null && this.isDirectInlineEligible(calleeIdx)) {
+              const calleeRoot = this.directCalleeRoot(calleeIdx)
+              if (calleeRoot && !readSeen.has(calleeRoot)) readStack.push(calleeRoot)
+            }
+          } catch { /* ignore */ }
         }
         if (block.opcode === 'data_variable') {
           try {
@@ -4956,6 +5438,9 @@ class ScriptCompiler {
     }
     // Greatest fixed point: drop vars with any non-numeric write.
     const good = new Set(writes.keys())
+    for (const key of [...good]) {
+      if (this.ctx.projectNonNumericVars.has(key)) good.delete(key)
+    }
     let changed = true
     while (changed) {
       changed = false
@@ -5046,7 +5531,7 @@ class ScriptCompiler {
           // preserved (write-back canonicalizes, reads normalize), exactly
           // matching the Val round-trip of the memory path.
           return [
-            ...this.emitListLoadF64Inline(this.listHdrBytes(listLayout), Instr.localGet(idxLocal)),
+            ...this.emitListLoadF64ForList(listLayout, Instr.localGet(idxLocal)),
             ...Instr.localSet(promoted),
           ]
         }
@@ -5056,7 +5541,7 @@ class ScriptCompiler {
           return this.emitVarStoreVal(
             layout,
             this.emitNumCanonicalInline(
-              this.emitListLoadF64Inline(this.listHdrBytes(listLayout), Instr.localGet(idxLocal)),
+              this.emitListLoadF64ForList(listLayout, Instr.localGet(idxLocal)),
             ),
           )
         }
@@ -5315,20 +5800,63 @@ class ScriptCompiler {
       } else if (op === 'procedures_call') {
         const code = String(block.mutation?.proccode ?? '')
         const calleeIdx = this.ctx.resolveProcedure(this.targetIndex, code, block)
-        const calleeScript = this.ctx.scripts[calleeIdx]!
-        const directIdx = this.ctx.directProcFuncIdx.get(calleeIdx)!
-        // Coherence across the call: only flush/reload promoted vars the
-        // callee (transitively) reads/writes. Unrelated registers stay cached.
-        const flushKeys = this.directCallFlushKeys(calleeIdx)
-        out.push(...this.emitDirectPromoFlush(flushKeys))
-        const argIds = parseJsonArray(block.mutation?.argumentids).map(String)
-        calleeScript.args.forEach((arg, ai) => {
-          const argId = argIds[ai] ?? arg.name
-          const spec = this.inputSpec(block, argId)
-          out.push(...this.emitNumInputSpec(spec, arg.defaultValue ?? 0))
-        })
-        out.push(...Instr.call(directIdx))
-        out.push(...this.emitDirectPromoReload(flushKeys))
+        // General-purpose inlining: eligible directMode callees are emitted
+        // inline with ZERO call overhead and ZERO variable flush/reload;
+        // caller and inlined callee share the same promoted f64 registers.
+        if (
+          calleeIdx !== null &&
+          this.directInlineDepth < ScriptCompiler.DIRECT_INLINE_MAX_DEPTH &&
+          this.isDirectInlineEligible(calleeIdx)
+        ) {
+          const calleeScript = this.ctx.scripts[calleeIdx]!
+          const calleeRoot = this.directCalleeRoot(calleeIdx)
+          const argIds = parseJsonArray(block.mutation?.argumentids).map(String)
+          // Evaluate call arguments into dedicated f64 locals for the
+          // inlined callee's params (push/pop directArgMap semantics).
+          const inlinedLocals: number[] = []
+          calleeScript.args.forEach((arg, ai) => {
+            const local = this.allocDirectF64Local()
+            inlinedLocals.push(local)
+            const argId = argIds[ai] ?? arg.name
+            const spec = this.inputSpec(block, argId)
+            out.push(...this.emitNumInputSpec(spec, arg.defaultValue ?? 0))
+            out.push(...Instr.localSet(local))
+          })
+          // Scratch scoping: a callee frame exposes ONLY its own params.
+          // A reporter naming the caller's parameter from inside a
+          // parameterless callee must yield 0 (Clause 13.5). Snapshot the
+          // full map, expose just the inlined callee's params, then restore.
+          const savedArgMap = new Map(this.directArgLocals)
+          this.directArgLocals.clear()
+          calleeScript.args.forEach((arg, ai) => {
+            this.directArgLocals.set(arg.name, inlinedLocals[ai]!)
+          })
+          this.directInlineDepth++
+          try {
+            out.push(...this.emitDirectChain(calleeRoot))
+          } finally {
+            this.directInlineDepth--
+            this.directArgLocals.clear()
+            for (const [name, local] of savedArgMap) this.directArgLocals.set(name, local)
+          }
+        } else if (calleeIdx === null) {
+          out.push(...this.emitExec(block))
+        } else {
+          const calleeScript = this.ctx.scripts[calleeIdx as number]!
+          const directIdx = this.ctx.directProcFuncIdx.get(calleeIdx as number)!
+          // Coherence across the call: only flush/reload promoted vars the
+          // callee (transitively) reads/writes. Unrelated registers stay cached.
+          const flushKeys = this.directCallFlushKeys(calleeIdx as number)
+          out.push(...this.emitDirectPromoFlush(flushKeys))
+          const argIds = parseJsonArray(block.mutation?.argumentids).map(String)
+          calleeScript.args.forEach((arg: ArgDef, ai: number) => {
+            const argId = argIds[ai] ?? arg.name
+            const spec = this.inputSpec(block, argId)
+            out.push(...this.emitNumInputSpec(spec, arg.defaultValue ?? 0))
+          })
+          out.push(...Instr.call(directIdx))
+          out.push(...this.emitDirectPromoReload(flushKeys))
+        }
       } else {
         out.push(...this.emitExec(block))
       }
@@ -5367,6 +5895,8 @@ interface CompileCtx {
   directProcFuncIdx: Map<number, number>
   directProcHasLoop: Map<number, boolean>
   directProcIsRecursive: Map<number, boolean>
+  projectNonNumericVars: Set<string>
+  projectNumericOnlyLists: Set<string>
   core: RuntimeCore
   ops: RuntimeOpsRefs
   staticPool: WasmStaticStringPool
@@ -5698,6 +6228,8 @@ export function compileSb3(input: Sb3Input): CompiledProject {
 
   const candidateDirect = new Set<number>()
   const procCallees = new Map<number, Set<number>>()
+  const procHasUnboundedLoop = new Set<number>()
+  const procReadsInputDirect = new Map<number, boolean>()
   const substackId = (b: Sb3Block, name: string): string | null => {
     const inp = (b.inputs as Record<string, unknown>)[name]
     if (!Array.isArray(inp)) return null
@@ -5774,6 +6306,8 @@ export function compileSb3(input: Sb3Input): CompiledProject {
     if (!hat) continue
     let ok = true
     let hasLoop = false
+    let hasUnboundedLoop = false
+    let readsInput = false
     const callees = new Set<number>()
     const visited = new Set<string>()
     const walk = (id: string | null): void => {
@@ -5794,35 +6328,32 @@ export function compileSb3(input: Sb3Input): CompiledProject {
             break
           }
         }
+        if (b.opcode === 'sensing_mousedown' || b.opcode === 'sensing_keypressed') {
+          readsInput = true
+        }
         if (b.opcode === 'control_repeat') hasLoop = true
+        // Unbounded loops (repeat_until / while) are allowed in direct mode:
+        // the `item of _BLOCK_DATA == "Y"` constant-false bug that stalled
+        // Paper Minecraft's DoSkySea in direct form is fixed, so warp
+        // procedures (and single-thread non-warp procedures that don't poll
+        // user input) can run these loops natively with the isWarp watchdog
+        // (`emitDirectWatchdog`) still throwing WarpYield on infinite spins.
+        // control_forever stays frame-based (cooperative yields + the empty
+        // warp-spin watchdog Error depend on frame PCs, which WASM locals
+        // cannot preserve across WarpYield).
+        if (b.opcode === 'control_repeat_until' || b.opcode === 'control_while') {
+          hasLoop = true
+          hasUnboundedLoop = true
+        }
+        if (b.opcode === 'control_forever') {
+          ok = false
+          break
+        }
         if (
-          b.opcode === 'control_repeat_until' ||
-          b.opcode === 'control_while' ||
           b.opcode === 'control_for_each' ||
-          b.opcode === 'control_for' ||
-          b.opcode === 'control_forever'
+          b.opcode === 'control_for'
         )
           hasLoop = true
-        if (b.opcode === 'control_forever') {
-          // Empty forever (no SUBSTACK) is the canonical infinite warp spin
-          // used by the watchdog test; keep it frame-based so it throws the
-          // 'Warp mode watchdog timeout' Error instead of a cooperative WarpYield.
-          const sub = (b.inputs as Record<string, unknown>)['SUBSTACK']
-          let hasSub = false
-          if (Array.isArray(sub)) {
-            for (let i = 1; i < sub.length; i++) {
-              const v = (sub as unknown[])[i]
-              if (typeof v === 'string' && target.blocks[v]) {
-                hasSub = true
-                break
-              }
-            }
-          }
-          if (!hasSub) {
-            ok = false
-            break
-          }
-        }
         if (b.opcode === 'procedures_call') {
           const code = String(b.mutation?.proccode ?? '')
           const calleeIdx = resolveProcSafe(script.targetIndex, code)
@@ -5862,6 +6393,8 @@ export function compileSb3(input: Sb3Input): CompiledProject {
         candidateDirect.add(script.index)
         directProcHasLoop.set(script.index, hasLoop)
         procCallees.set(script.index, callees)
+        if (hasUnboundedLoop) procHasUnboundedLoop.add(script.index)
+        procReadsInputDirect.set(script.index, readsInput)
       }
     }
   }
@@ -5879,6 +6412,34 @@ export function compileSb3(input: Sb3Input): CompiledProject {
           break
         }
         if (directProcHasLoop.get(c)) directProcHasLoop.set(idx, true)
+      }
+    }
+  }
+  // Input-wait loops must stay frame-based in non-warp procedures: a direct
+  // `repeat_until <mouse down?>` / `<key pressed?>` would spin natively
+  // within one step and never observe input posted between steps, while the
+  // frame form yields cooperatively each iteration. Warp procedures run
+  // atomically and read the current input state, so they stay direct.
+  // Transitive reads count: a caller waiting via a callee that polls input
+  // must yield as well. At runtime, emitCall additionally guards non-warp
+  // loops via threadCount (direct only when single-threaded).
+  {
+    const readsInputTransitive = (idx: number, seen: Set<number> = new Set()): boolean => {
+      if (seen.has(idx)) return false
+      seen.add(idx)
+      if (procReadsInputDirect.get(idx) === true) return true
+      for (const c of procCallees.get(idx) ?? []) {
+        if (readsInputTransitive(c, seen)) return true
+      }
+      return false
+    }
+    for (const idx of [...candidateDirect]) {
+      if (!procHasUnboundedLoop.has(idx)) continue
+      const script = scripts[idx]
+      if (!script || script.warp) continue
+      if (readsInputTransitive(idx)) {
+        candidateDirect.delete(idx)
+        procHasUnboundedLoop.delete(idx)
       }
     }
   }
@@ -5921,6 +6482,178 @@ export function compileSb3(input: Sb3Input): CompiledProject {
   const dummyCore = { heapPtr: -1, curTargetVarBase: -1, alloc: -1, numCanonical: -1, parseStrToNum: -1, valToNumber: -1, valToBool: -1, intToStr: -1, valToString: -1 } as unknown as RuntimeCore
   const dummyOps = { strConcat: -1, strLength: -1, strLetterOf: -1, strContains: -1, valCompare: -1, scratchMod: -1, scratchRound: -1 } as unknown as RuntimeOpsRefs
   const dummyLists = { listClear: -1, listLength: -1, listAdd: -1, listItemNum: -1, listReplaceNum: -1, listDeleteNum: -1, listInsertNum: -1, listIndexOf: -1, listContains: -1 } as unknown as RuntimeListsRefs
+  const projectNonNumericVars = new Set<string>()
+  const markNonNumericVar = (layout: MemoryVarLayout | undefined): void => {
+    if (!layout) return
+    // Must match ScriptCompiler.directPromoKey(): `${targetIndex}:${isStage?1:0}:${key}`.
+    // A previous revision used `S:${slot}` / `L:${target}:${slot}` here, which
+    // never matched the promo keys, so the exclusion below was dead code and
+    // string vars like FSPT `mindist` ("infinity") were still promoted to f64
+    // (valToNumber("infinity")=NaN→0), yielding mindist=0 and sky-only output.
+    projectNonNumericVars.add(`${layout.targetIndex}:${layout.isStage ? 1 : 0}:${layout.key}`)
+  }
+  const isNonNumericLiteralVal = (v: unknown): boolean => {
+    if (typeof v === 'number') return false
+    if (typeof v === 'boolean') return true
+    if (typeof v === 'string') {
+      const t = v.trim()
+      return t === '' || Number.isNaN(Number(t))
+    }
+    return false
+  }
+  for (const layout of memoryVars) {
+    if (isNonNumericLiteralVal(layout.initial)) markNonNumericVar(layout)
+  }
+  project.targets.forEach((target, tIdx) => {
+    for (const b of Object.values(target.blocks)) {
+      if (b.opcode !== 'data_setvariableto') continue
+      const vf = b.fields?.['VARIABLE']
+      const varToken = Array.isArray(vf) ? (vf[1] ?? vf[0] ?? '') : (vf ?? '')
+      const vKey = String(varToken)
+      const layout =
+        memoryVarByKey.get(`${tIdx}:${vKey}`) ??
+        memoryVarByKey.get(`${stageIndex}:${vKey}`)
+      if (!layout) continue
+      const valInp = b.inputs?.['VALUE']
+      if (!Array.isArray(valInp) || valInp.length < 2) continue
+      const first = valInp[1]
+      if (Array.isArray(first) && first.length >= 2) {
+        const ptype = Number(first[0])
+        if (ptype >= 4 && ptype <= 10 && isNonNumericLiteralVal(first[1])) {
+          markNonNumericVar(layout)
+        }
+      } else if (typeof first === 'string') {
+        const vb = target.blocks[first]
+        if (
+          vb &&
+          (vb.opcode === 'operator_join' ||
+            vb.opcode === 'operator_letter_of' ||
+            vb.opcode === 'sensing_answer' ||
+            vb.opcode === 'sensing_username')
+        ) {
+          markNonNumericVar(layout)
+        }
+      }
+    }
+  })
+
+  // Numeric-only WLists: initial values AND all data_addtolist /
+  // data_replaceitemoflist / data_insertatlist writes are provably numeric
+  // (no non-numeric literals, no string-producing ops). For these, WList
+  // already stores NaN-boxed i64 whose bits are identical to f64 bits, so
+  // numeric loads can use a bare f64.load with zero tag check.
+  const projectNumericOnlyLists = new Set<string>()
+  {
+    const isStrictNumericInitial = (v: unknown): boolean => {
+      if (typeof v === 'number') return true
+      if (typeof v === 'string' && v !== '' && String(Number(v)) === v) return true
+      return false
+    }
+    const NUMERIC_LIST_WRITE_OPS = new Set([
+      'operator_add',
+      'operator_subtract',
+      'operator_multiply',
+      'operator_divide',
+      'operator_random',
+      'operator_mod',
+      'operator_round',
+      'operator_mathop',
+      'operator_length',
+      'data_lengthoflist',
+      'data_itemnumoflist',
+      'control_get_counter',
+      'motion_xposition',
+      'motion_yposition',
+      'motion_direction',
+      'motion_size',
+      'looks_size',
+      'looks_ghosteffect',
+      'looks_brightnesseffect',
+      'sensing_timer',
+      'sensing_distanceto',
+      'sensing_loudness',
+      'sensing_dayssince2000',
+      'sound_volume',
+      'procedures_argument_reporter_string_number',
+      'procedures_argument_reporter_boolean',
+      'argument_reporter_string_number',
+      'argument_reporter_boolean',
+    ])
+    const resolveListKey = (tIdx: number, token: unknown): string | null => {
+      const text = String(token ?? '')
+      if (!text) return null
+      const target = project.targets[tIdx]
+      if (!target) return null
+      if (Object.prototype.hasOwnProperty.call(target.lists, text)) return `${tIdx}:${text}`
+      const stage = project.targets[stageIndex]
+      if (stage && Object.prototype.hasOwnProperty.call(stage.lists, text)) return `${stageIndex}:${text}`
+      if (!target.isStage) {
+        for (const [id, [name]] of Object.entries(target.lists)) {
+          if (name === text) return `${tIdx}:${id}`
+        }
+      }
+      if (stage) {
+        for (const [id, [name]] of Object.entries(stage.lists)) {
+          if (name === text) return `${stageIndex}:${id}`
+        }
+      }
+      return null
+    }
+    const blockLiteralOf = (b: Sb3Block): unknown =>
+      (b.fields?.['TEXT']?.[0] ?? b.fields?.['VALUE']?.[0] ?? b.fields?.['COLOUR']?.[0] ?? b.fields?.['COLOR']?.[0] ?? Object.values(b.fields ?? {})[0]?.[0] ?? '')
+    const isNumericWriteValue = (target: Sb3Target, block: Sb3Block): boolean => {
+      const inpRaw = (block.inputs as Record<string, unknown>)['ITEM'] ?? (block.inputs as Record<string, unknown>)['VALUE']
+      if (!Array.isArray(inpRaw) || inpRaw.length < 2) return false
+      const payload = (inpRaw as unknown[])[1]
+      if (typeof payload === 'string') {
+        const vb = (target.blocks as Record<string, Sb3Block>)[payload]
+        if (!vb) {
+          const shadow = (inpRaw as unknown[])[2]
+          if (Array.isArray(shadow) && shadow.length >= 2) {
+            const ptype = Number((shadow as unknown[])[0])
+            if (ptype === 12 || ptype === 13) return false
+            return numericLiteralValue((shadow as unknown[])[1]) !== null
+          }
+          return false
+        }
+        const op = vb.opcode
+        if (op === 'text' || op === 'math_number' || op === 'colour_picker') {
+          return numericLiteralValue(blockLiteralOf(vb)) !== null
+        }
+        // Conservative: list items / variables / sensors may hold strings.
+        if (op === 'data_itemoflist' || op === 'data_variable' || op === 'data_listcontents') return false
+        return NUMERIC_LIST_WRITE_OPS.has(op)
+      }
+      if (Array.isArray(payload) && payload.length >= 2) {
+        const ptype = Number((payload as unknown[])[0])
+        if (ptype === 12 || ptype === 13) return false
+        return numericLiteralValue((payload as unknown[])[1]) !== null
+      }
+      return false
+    }
+    const candidates = new Map<string, MemoryListLayout>()
+    for (const layout of memoryLists) {
+      const init = (layout as unknown as { initial?: unknown[] }).initial ?? []
+      if (init.every(isStrictNumericInitial)) candidates.set(`${layout.targetIndex}:${layout.key}`, layout)
+    }
+    if (candidates.size > 0) {
+      const disqualified = new Set<string>()
+      project.targets.forEach((target, tIdx) => {
+        for (const b of Object.values(target.blocks)) {
+          if (b.opcode !== 'data_addtolist' && b.opcode !== 'data_replaceitemoflist' && b.opcode !== 'data_insertatlist') continue
+          const fld = (b.fields as Record<string, unknown>)?.['LIST']
+          const token = Array.isArray(fld) ? ((fld as unknown[])[1] ?? (fld as unknown[])[0] ?? '') : (fld ?? '')
+          const key = resolveListKey(tIdx, token)
+          if (!key || !candidates.has(key) || disqualified.has(key)) continue
+          if (!isNumericWriteValue(target, b)) disqualified.add(key)
+        }
+      })
+      for (const key of candidates.keys()) {
+        if (!disqualified.has(key)) projectNumericOnlyLists.add(key)
+      }
+    }
+  }
+
   const ctx: CompileCtx = {
     scripts,
     project,
@@ -5933,6 +6666,8 @@ export function compileSb3(input: Sb3Input): CompiledProject {
     directProcFuncIdx,
     directProcHasLoop,
     directProcIsRecursive,
+    projectNonNumericVars,
+    projectNumericOnlyLists,
     core: dummyCore,
     ops: dummyOps,
     staticPool,
